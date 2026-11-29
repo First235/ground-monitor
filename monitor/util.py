@@ -9,14 +9,78 @@ import jpholiday
 import requests
 
 JST = dt.timezone(dt.timedelta(hours=9))
-UA = "ground-monitor (personal availability checker; polite; contact via repo)"
+# 実ブラウザのUser-Agentの末尾に付ける識別子（監視ツールであることを明示）
+UA_SUFFIX = "ground-monitor/1.0 (personal availability checker)"
 STATE_FILE = "state.json"
 DEBUG_DIR = "debug"
+
+# 停止時間帯の画面に出る文言
+CLOSED_WORDS = ("システム休止", "休止中", "メンテナンス", "サービス時間外", "利用時間外", "受付時間外")
 
 
 class SkipSite(Exception):
     """メンテナンス中など、エラーではないが今回スキップする場合に投げる"""
 
+
+class BotCheck(Exception):
+    """サイト側のボット確認（Cloudflare Turnstile 等）が表示された場合に投げる。
+    このツールはボット確認を回避しない。表示されたら取得を諦めて報告だけする。"""
+
+
+# ---------------- ブラウザ ----------------
+
+_ua_cache: dict[str, str] = {}
+
+
+def new_context(browser):
+    """実ブラウザのUAの末尾に識別子を付けたコンテキストを作る。
+
+    UAを丸ごと独自の文字列にすると、中央区のシステム(ASP.NET)が
+    「未対応ブラウザ」と判定して画面遷移用のスクリプトを出力せず、
+    「次へ」ボタンが効かなくなる。そのためブラウザ本来のUAは残す。"""
+    if "ua" not in _ua_cache:
+        ctx = browser.new_context()
+        try:
+            base = ctx.new_page().evaluate("() => navigator.userAgent")
+        finally:
+            ctx.close()
+        _ua_cache["ua"] = f"{base} {UA_SUFFIX}"
+    return browser.new_context(user_agent=_ua_cache["ua"], locale="ja-JP")
+
+
+def is_closed_text(text: str) -> bool:
+    return any(w in (text or "") for w in CLOSED_WORDS)
+
+
+def looks_closed(page) -> bool:
+    """いま表示中の画面が停止時間帯の案内っぽいか（タイトル＋本文冒頭で判定）。
+    お知らせ欄の「メンテナンス予告」で誤判定しないよう、各サイトでは
+    「操作に失敗したとき」にだけこの判定を使う。page は Page でも Frame でも可"""
+    try:
+        text = page.evaluate(
+            "() => (document.title || '') + ' ' +"
+            " (document.body ? document.body.innerText.slice(0, 600) : '')"
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    return is_closed_text(text)
+
+
+def short_reason(e: Exception) -> str:
+    """Discord通知用にエラー内容を短い日本語にする"""
+    msg = str(e)
+    if "ERR_NAME_NOT_RESOLVED" in msg or "ERR_CONNECTION" in msg or "ERR_TIMED_OUT" in msg \
+            or "ERR_ADDRESS_UNREACHABLE" in msg or "ERR_EMPTY_RESPONSE" in msg:
+        return "サイトに接続できない"
+    if "goto" in msg and "Timeout" in msg:
+        return "サイトに接続できない(タイムアウト)"
+    if "Timeout" in msg:
+        return "画面の操作がタイムアウト"
+    first = msg.strip().splitlines()[0] if msg.strip() else type(e).__name__
+    return first[:60]
+
+
+# ---------------- 日付 ----------------
 
 def today_jst() -> dt.date:
     return dt.datetime.now(JST).date()

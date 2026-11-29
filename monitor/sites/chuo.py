@@ -1,75 +1,69 @@
-"""中央区 (www.11489.jp/Chuo) ASP.NET WebForms 型。
-※トップページは frameset なので、name="center" のフレーム内を操作する。
+"""中央区 (www.11489.jp/Chuo) ASP.NET WebForms 型。実画面で確認済み(2026-11)。
 流れ: トップ → 公共施設予約メニュー → 空き照会・予約の申込 → 区立運動場等
 → 日時選択(1ヶ月・土日祝) → 施設別空き状況(○△×) → セル選択 → 時間帯別空き状況。
-時間帯別の解析に失敗した場合は日単位（○/△）で通知する。
+
+・ブラウザのUAによっては frameset 表示になるので、その場合は中のフレームを操作する。
+・施設別空き状況のセルは <a id="..._bYYYYMMDD">、施設名は <span id="..._lblShitsujou">。
+・時間帯別は施設×日付ごとに table[id$=_dgTable]。見出し行の先頭が日付、以降が時間帯。
+時間帯別の取得に失敗した場合は日単位（○/△）で通知する。
 """
-import datetime as dt
 import re
 
-from ..util import UA, SkipSite, dump_debug, start_hour_ok
+from ..util import SkipSite, dump_debug, looks_closed, new_context, start_hour_ok
 
 HOME = "https://www.11489.jp/Chuo/web/"
 BOOKING_URL = HOME
+
+MAX_PERIODS = 2  # 1ヶ月表示 × 2期間（今日から約2ヶ月先まで）
 
 
 def fetch(browser, cfg, filters, dates) -> set[tuple[str, str, str]]:
     date_set = {d.isoformat() for d in dates}
     results: set[tuple[str, str, str]] = set()
-    ctx = browser.new_context(user_agent=UA, locale="ja-JP")
+    ctx = new_context(browser)
     page = ctx.new_page()
-    fr = page
     try:
         page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(4000)
-        fr = _get_frame(page)
-        print(f"[chuo] frame url: {fr.url}")
+        print(f"[chuo] 開始: {_get_frame(page).url}")
 
-        head = fr.evaluate("() => document.body ? document.body.innerText.slice(0, 500) : ''")
-        if any(w in head for w in ("休止", "メンテナンス", "サービス時間外", "利用時間外")):
-            raise SkipSite("中央区システムが停止時間帯")
-
-        _click(page, fr, "公共施設予約メニュー")
-        fr = _get_frame(page)
-        _click(page, fr, re.compile("空き照会・予約の申込"))
-        fr = _get_frame(page)
+        _click(page, "公共施設予約メニュー")
+        _click(page, re.compile("空き照会・予約の申込"))
 
         # 施設検索: 「区立運動場等」を選んで次へ
-        fr.get_by_text("区立運動場等", exact=False).first.click()
-        page.wait_for_timeout(1500)
-        _click(page, fr, re.compile("次へ"))
-        fr = _get_frame(page)
-        print(f"[chuo] 日時選択へ: {fr.url}")
+        _click(page, cfg.get("category", "区立運動場等"), exact=True, wait=1500)
+        _click(page, re.compile("次へ"))
+        _expect(page, "NichijiSentaku", "日時選択")
 
-        # 日時選択: 1ヶ月・土日祝（各クリックでポストバック）
+        # 日時選択: 1ヶ月・土日祝（各クリックで画面が再読込される）
         for name in ["1ヶ月", "土", "日", "祝"]:
-            fr = _get_frame(page)
-            _click(page, fr, name, exact=True)
-        fr = _get_frame(page)
-        _click(page, fr, re.compile("次へ"))
-        fr = _get_frame(page)
-        print(f"[chuo] 施設別空き状況: {fr.url}")
+            _click(page, name, exact=True)
+        _click(page, re.compile("次へ"))
+        _expect(page, "ShisetsubetsuAkiJoukyou", "施設別空き状況")
 
-        # 施設別空き状況（今月）→ 次の期間（翌月）
-        for period in range(2):
+        # 施設別空き状況（今の期間）→ 次の期間
+        for period in range(MAX_PERIODS):
             fr = _get_frame(page)
-            month_hits = _parse_month_grid(fr, cfg["facilities"], date_set)
-            print(f"[chuo] 期間{period + 1}: ○△セル {len(month_hits)}件")
-            if month_hits:
-                slot_results = _drill_time_slots(page, fr, month_hits, filters)
-                if slot_results is None:
-                    for fac, d, status in month_hits:
-                        results.add((fac, d, f"終日({status})※要時間確認"))
+            hits = _parse_day_grid(fr, cfg["facilities"], date_set)
+            print(f"[chuo] 期間{period + 1}: 対象日の○△ {len(hits)}件")
+            if hits:
+                slots = _drill_time_slots(page, hits, filters, date_set)
+                if slots is None:
+                    for fac, d, status, _ in hits:
+                        results.add((fac, d, f"終日({status})※時間帯は要確認"))
                 else:
-                    results.update(slot_results)
-            if period == 0:
+                    results.update(slots)
+            if period + 1 < MAX_PERIODS:
                 try:
-                    fr = _get_frame(page)
-                    _click(page, fr, re.compile("次の期間"))
-                except Exception:  # noqa: BLE001
+                    _click(page, re.compile("次の期間"))
+                except Exception as e:  # noqa: BLE001
+                    print(f"[chuo] 次の期間へ進めないため終了: {str(e)[:80]}")
                     break
         return results
     except Exception:
+        fr = _get_frame(page)
+        if looks_closed(fr):
+            raise SkipSite("中央区システムが停止時間帯") from None
         dump_debug(fr, "chuo_error")
         raise
     finally:
@@ -77,146 +71,125 @@ def fetch(browser, cfg, filters, dates) -> set[tuple[str, str, str]]:
 
 
 def _get_frame(page):
-    """frameset の中身（アプリ本体）のフレームを取得"""
+    """frameset 表示のときは中身（アプリ本体）のフレーム、そうでなければページ本体"""
     for f in page.frames:
         if f is not page.main_frame and ("Wg_" in f.url or "StartPage" in f.url or f.name == "center"):
             return f
-    # フレームが無い場合はページ本体を返す
     return page.main_frame
 
 
-def _click(page, fr, name, exact=False):
+def _click(page, name, exact=False, wait=2500):
+    fr = _get_frame(page)
     fr.get_by_role("button", name=name, exact=exact).first.click()
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(wait)
 
 
-def _parse_month_grid(fr, facilities, date_set):
-    """施設別空き状況の表から (施設, 日付, ○|△) を抽出"""
-    body = fr.evaluate("() => document.body.innerText")
-    ym = re.search(r"(\d{4})年(\d{1,2})月", body)
-    if not ym:
-        dump_debug(fr, "chuo_no_month")
-        return []
-    year, month = int(ym.group(1)), int(ym.group(2))
+def _expect(page, url_part, label):
+    """想定の画面に進めたか確認（進めていなければ原因が分かる形で止める）"""
+    fr = _get_frame(page)
+    for _ in range(10):
+        if url_part in fr.url:
+            print(f"[chuo] {label}: OK")
+            return
+        page.wait_for_timeout(1000)
+        fr = _get_frame(page)
+    raise RuntimeError(f"「{label}」画面に進めない（現在: {fr.url.rsplit('/', 1)[-1]}）")
 
-    data = fr.evaluate(
-        """() => {
-          const tables = [...document.querySelectorAll('table')];
-          const t = tables.find(t => /定員/.test(t.textContent) && /[○△×－]/.test(t.textContent));
-          if (!t) return null;
-          return [...t.rows].map(r => [...r.cells].map(c => c.textContent.trim()));
-        }"""
+
+def _parse_day_grid(fr, facilities, date_set):
+    """施設別空き状況から (施設, 日付ISO, ○|△, セルid) を抽出"""
+    grid = fr.evaluate(
+        r"""() => ({
+          // 表にある施設名（受付期間外の月はセルがリンクにならないので、施設名で表の有無を判定）
+          names: [...document.querySelectorAll('span[id$="_lblShitsujou"]')].map(s => s.textContent.trim()),
+          cells: [...document.querySelectorAll('a[id]')]
+            .filter(a => /_b\d{8}$/.test(a.id))
+            .map(a => {
+              const tr = a.closest('tr');
+              const name = tr ? tr.querySelector('span[id$="_lblShitsujou"]') : null;
+              return {id: a.id, text: a.textContent.trim(), fac: name ? name.textContent.trim() : ''};
+            }),
+        })"""
     )
-    if not data:
+    names, cells = grid["names"], grid["cells"]
+    if not names:
         dump_debug(fr, "chuo_no_grid")
-        return []
-
-    header, hidx = None, -1
-    for i, row in enumerate(data):
-        if sum(1 for c in row if re.fullmatch(r"\d{1,2}\s*[月火水木金土日祝]", c)) >= 3:
-            header, hidx = row, i
-            break
-    if header is None:
-        dump_debug(fr, "chuo_no_header")
-        return []
-
-    col_dates = {}
-    prev_day = 0
-    m, y = month, year
-    for i, c in enumerate(header):
-        dm = re.fullmatch(r"(\d{1,2})\s*[月火水木金土日祝]", c)
-        if dm:
-            day = int(dm.group(1))
-            if day < prev_day:  # 月替わり（例 26 → 1）
-                m += 1
-                if m > 12:
-                    m, y = 1, y + 1
-            prev_day = day
-            col_dates[i] = dt.date(y, m, day).isoformat()
+        raise RuntimeError("施設別空き状況の表が見つからない")
+    missing = [f for f in facilities if f not in names]
+    if missing:
+        raise RuntimeError(f"config の施設名が表に無い: {missing}（表にある施設: {names}）")
 
     hits = []
-    for row in data[hidx + 1:]:
-        if not row:
+    for c in cells:
+        if c["fac"] not in facilities:
             continue
-        fac = row[0]
-        if fac not in facilities:
-            continue
-        statuses = [c for c in row[1:] if c in ("○", "△", "×", "－", "休", "＊", "選択")]
-        date_cols = sorted(col_dates.keys())
-        for j, st in enumerate(statuses):
-            if j >= len(date_cols):
-                break
-            d = col_dates[date_cols[j]]
-            if st in ("○", "△") and d in date_set:
-                hits.append((fac, d, st))
+        ymd = c["id"][-8:]
+        d = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}"
+        status = c["text"].replace("選択", "")
+        if status in ("○", "△") and d in date_set:
+            hits.append((c["fac"], d, status, c["id"]))
     return hits
 
 
-def _drill_time_slots(page, fr, month_hits, filters):
-    """○/△セルを選択して時間帯別空き状況へ進み、時間帯を取得。
+def _drill_time_slots(page, hits, filters, date_set):
+    """○/△セルを選択して時間帯別空き状況へ進み、時間帯を取得して元の画面へ戻る。
     失敗したら None（呼び出し側で日単位にフォールバック）"""
     try:
-        selected = 0
-        for fac in sorted({f for f, _, _ in month_hits}):
-            row = fr.locator("tr", has_text=fac).last
-            links = row.get_by_role("link")
-            for k in range(links.count()):
-                t = links.nth(k).inner_text().strip()
-                if t in ("○", "△"):
-                    links.nth(k).click()
-                    page.wait_for_timeout(500)
-                    selected += 1
-        print(f"[chuo] セル選択 {selected}件")
-        if selected == 0:
-            return None
-        _click(page, fr, re.compile("次へ"))
-        fr2 = _get_frame(page)
-        slots = _parse_time_page(fr2, filters)
-        print(f"[chuo] 時間帯別: {len(slots)}件")
-        _click(page, fr2, re.compile("戻る"))
+        for _, _, _, cell_id in hits:
+            fr = _get_frame(page)
+            fr.locator(f"#{cell_id}").click()
+            page.wait_for_timeout(1500)
+        print(f"[chuo] セル選択 {len(hits)}件")
+        _click(page, re.compile("次へ"))
+        _expect(page, "JikantaibetsuAkiJoukyou", "時間帯別空き状況")
+        fr = _get_frame(page)
+        slots = _parse_time_page(fr, filters, date_set)
+        print(f"[chuo] 時間帯別: 条件に合う空き {len(slots)}件")
+        _click(page, re.compile("戻る"))
         return slots
     except Exception as e:  # noqa: BLE001
         print(f"[chuo] 時間帯別の取得に失敗: {e}")
-        dump_debug(fr, "chuo_timeslot_error")
+        dump_debug(_get_frame(page), "chuo_timeslot_error")
         return None
 
 
-def _parse_time_page(fr, filters):
-    results = set()
+def _parse_time_page(fr, filters, date_set):
     tables = fr.evaluate(
-        """() => [...document.querySelectorAll('table')].map(t => ({
-             text: t.textContent,
-             rows: [...t.rows].map(r => [...r.cells].map(c => c.textContent.trim()))
-           }))"""
+        r"""() => [...document.querySelectorAll('table[id$="_dgTable"]')].map(t => {
+          const name = document.getElementById(t.id.replace(/_dgTable$/, '_lblShitsujou'));
+          return {
+            fac: name ? name.textContent.trim() : '',
+            rows: [...t.rows].map(r => [...r.cells].map(c => c.textContent.trim().replace(/\s+/g, ''))),
+          };
+        })"""
     )
+    results = set()
     for t in tables:
-        if "時" not in t["text"] or not re.search(r"[○△]", t["text"]):
-            continue
         rows = t["rows"]
-        if not rows:
+        if len(rows) < 2:
             continue
-        header = rows[0]
-        time_cols = {}
-        for i, c in enumerate(header):
-            c2 = _z2h(c)
-            if re.search(r"\d{1,2}\s*[:時]", c2) and ("～" in c2 or "〜" in c2 or "-" in c2):
-                time_cols[i] = c2
-        if not time_cols:
+        header = [_z2h(c) for c in rows[0]]
+        dm = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", header[0])
+        if not dm:
+            continue
+        d = f"{int(dm.group(1)):04d}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+        if d not in date_set:
             continue
         for row in rows[1:]:
-            joined = _z2h(" ".join(row))
-            dm = re.search(r"(\d{4})[年/](\d{1,2})[月/](\d{1,2})", joined)
-            if not dm:
-                continue
-            d = dt.date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3))).isoformat()
-            fac = row[0].strip() if row else ""
+            men = row[0] if row else ""
+            fac = f"{t['fac']} {men}".strip() or "中央区施設"
             for i, cell in enumerate(row):
-                if i in time_cols and cell.strip() in ("○", "△"):
-                    label = time_cols[i]
-                    if start_hour_ok(label, filters["start_hour_min"], filters["start_hour_max"]):
-                        results.add((fac or "中央区施設", d, label))
+                if i >= len(header) or not re.search(r"\d{1,2}:\d{2}", header[i]):
+                    continue
+                status = cell.replace("選択", "")
+                if status not in ("○", "△"):
+                    continue
+                label = header[i]  # 例 "10:30～12:30"
+                if not start_hour_ok(label, filters["start_hour_min"], filters["start_hour_max"]):
+                    continue
+                results.add((fac, d, label if status == "○" else f"{label}(△用途により可)"))
     return results
 
 
 def _z2h(s: str) -> str:
-    return s.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    return s.translate(str.maketrans("０１２３４５６７８９：", "0123456789:"))

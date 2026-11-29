@@ -10,7 +10,7 @@
 import datetime as dt
 import re
 
-from ..util import UA, SkipSite, dump_debug, start_hour_ok, today_jst
+from ..util import SkipSite, dump_debug, looks_closed, new_context, start_hour_ok, today_jst
 
 HOME = "https://www.yoyaku.city.ota.tokyo.jp/eshisetsu/menu/Welcome.cgi"
 BOOKING_URL = "https://www.yoyaku.city.ota.tokyo.jp/"
@@ -20,15 +20,12 @@ def fetch(browser, cfg, filters, dates) -> set[tuple[str, str, str]]:
     date_set = {d.isoformat() for d in dates}
     end_iso = max(date_set)
     results: set[tuple[str, str, str]] = set()
-    ctx = browser.new_context(user_agent=UA, locale="ja-JP")
+    ctx = new_context(browser)
     page = ctx.new_page()
     try:
         page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(3000)
-
-        # 夜間などのシステム休止を検知（エラー扱いにしない）
-        if "休止" in (page.title() or ""):
-            raise SkipSite("うぐいすネットがシステム休止中")
+        _raise_if_closed(page)
 
         # 1. 申込の種類: 施設の空き照会／予約申込（ラジオをJSで確実に選択）
         _js_check_radio_by_label(page, "施設の空き照会／予約申込")
@@ -46,6 +43,8 @@ def fetch(browser, cfg, filters, dates) -> set[tuple[str, str, str]]:
         _click_any(page, "選択した条件で次へ")
         page.wait_for_url("**/Login.cgi**", timeout=30000)
         page.wait_for_timeout(3000)
+        # ※夜間(午前2〜5時)はトップページは普通に表示され、ここで初めて「システム休止」になる
+        _raise_if_closed(page)
         print(f"[ota] 施設選択ページ: {page.url}")
 
         # 5. 施設を全て選択する → 選択した施設で検索
@@ -53,14 +52,19 @@ def fetch(browser, cfg, filters, dates) -> set[tuple[str, str, str]]:
         page.wait_for_timeout(1500)
         _click_any(page, "選択した施設で検索")
         page.wait_for_url("**/yoyaku/**", timeout=30000)
-        page.wait_for_timeout(3000)
+        page.wait_for_load_state("domcontentloaded")
+        _raise_if_closed(page)
+        page.locator("table.box_calendar").first.wait_for(state="attached", timeout=30000)
+        page.wait_for_timeout(1000)
         print(f"[ota] 空き状況グリッド: {page.url}")
 
         # 6. 週送りしながらグリッドを読む（7日表示 × 最大10週 ≒ 対象期間をカバー）
         for week in range(10):
             max_date = _parse_grid(page, cfg, filters, date_set, results)
+            if max_date is None:
+                raise RuntimeError("空き状況の表が読み取れない")
             print(f"[ota] week{week + 1}: 最終列 {max_date}, 累計空き {len(results)}件")
-            if max_date and max_date >= end_iso:
+            if max_date >= end_iso:
                 break
             if not _next_week(page):
                 print("[ota] 次の7日分ボタンが押せないため終了")
@@ -69,10 +73,28 @@ def fetch(browser, cfg, filters, dates) -> set[tuple[str, str, str]]:
     except SkipSite:
         raise
     except Exception:
+        if _is_closed(page) or looks_closed(page):
+            raise SkipSite("うぐいすネットがシステム休止中") from None
         dump_debug(page, "ota_error")
         raise
     finally:
         ctx.close()
+
+
+def _is_closed(page) -> bool:
+    """「システム休止」画面か（タイトルに（システム休止）、見出しに システム休止 が出る）"""
+    try:
+        return page.evaluate(
+            """() => /休止/.test(document.title || '') ||
+                 [...document.querySelectorAll('h1,h2')].some(h => /システム休止/.test(h.textContent))"""
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _raise_if_closed(page):
+    if _is_closed(page):
+        raise SkipSite("うぐいすネットがシステム休止中（夜間の受付時間外）")
 
 
 def _click_any(page, text):
@@ -124,7 +146,8 @@ def _parse_grid(page, cfg, filters, date_set, results):
           return [...t.rows].map(r => [...r.cells].map(c => {
             const img = c.querySelector('img');
             return {text: c.textContent.trim().replace(/\\s+/g, ' '),
-                    alt: img ? img.alt : null};
+                    alt: img ? img.alt : null,
+                    src: img ? (img.getAttribute('src') || '') : ''};
           }));
         }"""
     )
@@ -158,16 +181,32 @@ def _parse_grid(page, cfg, filters, date_set, results):
             if i not in col_dates:
                 continue
             alt = cell["alt"] or ""
-            # 空きセルの alt は「空いています」(icn_scche_ok.png)
-            if "空い" in alt or "空き" in alt:
+            # 空きセルは icn_scche_ok.png（alt「空いています」）。
+            # それ以外: noset=予約済み / out=対象外 / rest=休館日 / hoshu=保守点検 など
+            if "icn_scche_ok" in cell.get("src", "") or "空い" in alt:
                 d = col_dates[i]
                 if d in date_set:
                     results.add((fac, d, slot))
     return max(col_dates.values())
 
 
+def _header_text(page) -> str:
+    """表の見出し行（日付の並び）。表の切り替わり判定に使う"""
+    try:
+        return page.evaluate(
+            """() => {
+              const t = document.querySelector('table.box_calendar');
+              return t && t.rows.length ? t.rows[0].textContent.replace(/\\s+/g, '') : '';
+            }"""
+        )
+    except Exception:  # noqa: BLE001  画面遷移の途中
+        return ""
+
+
 def _next_week(page) -> bool:
-    """「次の7日分」は <a class="link next">"""
+    """「次の7日分」(<a class="link next">) を押し、表が次の週に切り替わるまで待つ。
+    ※押した直後は読み込み途中の空ページになるので、固定秒数ではなく見出しの変化で待つ"""
+    before = _header_text(page)
     try:
         clicked = page.evaluate(
             """() => {
@@ -177,10 +216,16 @@ def _next_week(page) -> bool:
               return true;
             }"""
         )
-        if not clicked:
-            return False
-        page.wait_for_timeout(3000)
-        return True
     except Exception as e:  # noqa: BLE001
         print(f"[ota] 週送り失敗: {e}")
         return False
+    if not clicked:
+        return False
+    for _ in range(60):  # 最大約30秒
+        page.wait_for_timeout(500)
+        now = _header_text(page)
+        if now and now != before:
+            page.wait_for_timeout(500)
+            return True
+    print("[ota] 次の7日分に切り替わらない")
+    return False

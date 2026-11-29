@@ -17,7 +17,9 @@ sites:
   chuo:
     enabled: true
     name: 中央区
-    # 施設別空き状況の表で監視する行（施設名）
+    # 施設検索の画面で選ぶ分類
+    category: 区立運動場等
+    # 施設別空き状況の表で監視する行（施設名。表の表記と完全一致で書く）
     facilities: [月島運動場, 浜町運動場]
 
   shinagawa:
@@ -49,8 +51,13 @@ sites:
     # 空き状況の表のうち監視する行（正規表現）
     row_filter: 錦糸公園野球場
 
+  # ※杉並区（さざんかねっと）は 2026年11月時点で空き状況の画面に
+  #   ボット確認（Cloudflare Turnstile）が入っており、自動アクセスでは
+  #   チェックボックス認証を求められて先へ進めません。
+  #   このツールはボット確認を回避しないため、監視対象から外しています。
+  #   （true に戻しても「ボット確認が表示された」と通知されるだけです）
   suginami:
-    enabled: true
+    enabled: false
     name: 杉並区
     base_url: https://www.shisetsuyoyaku.city.suginami.tokyo.jp
     category_button: スポーツ施設

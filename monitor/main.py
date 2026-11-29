@@ -21,6 +21,8 @@ SITE_MODULES = {
 }
 
 WD_JP = "月火水木金土日"
+ERROR_NOTIFY_INTERVAL = dt.timedelta(hours=6)   # エラー通知の最短間隔
+STALE_AFTER = dt.timedelta(hours=24)            # これ以上取得できていなければ知らせる
 
 
 def fmt_date(iso: str) -> str:
@@ -33,11 +35,16 @@ def main() -> int:
         config = yaml.safe_load(f)
     filters = config["filters"]
     dates = util.target_dates(filters["days"], filters.get("months_ahead", 1))
+    if not dates:
+        print("[info] 監視対象日がありません")
+        return 0
     print(f"[info] 監視対象日: {len(dates)}日 ({dates[0]}〜{dates[-1]})")
 
     state = util.load_state()
+    state.setdefault("sites", {})
+    now = dt.datetime.now(util.JST)
     notify_lines: list[str] = []
-    errors: list[str] = []
+    problems: list[str] = []   # 「区名（理由）」
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
@@ -53,6 +60,8 @@ def main() -> int:
             try:
                 slots = fetch(browser, site_cfg, filters, dates)
                 print(f"[info] {name}: 空きコマ {len(slots)}件")
+                for fac, d, slot in sorted(slots):
+                    print(f"[info]   {fac}  {fmt_date(d)}  {slot}")
                 available = {f"{fac}|{d}|{slot}" for fac, d, slot in slots}
                 new_keys = util.diff_new(state, key, available)
                 if new_keys:
@@ -65,25 +74,33 @@ def main() -> int:
                         notify_lines.append(f"→ 予約: {url}")
                     notify_lines.append("")
             except util.SkipSite as e:
+                # 夜間停止などは正常扱い。ただし丸1日以上続くなら知らせる
                 print(f"[skip] {name}: {e}")
+                site_state = state["sites"].setdefault(key, {})
+                since = site_state.get("last_ok") or site_state.setdefault(
+                    "first_skip", now.isoformat(timespec="seconds"))
+                if now - dt.datetime.fromisoformat(since) > STALE_AFTER:
+                    problems.append(f"{name}（24時間以上スキップが続いている: {e}）")
+            except util.BotCheck as e:
+                print(f"[blocked] {name}: {e}")
+                problems.append(f"{name}（{e}）")
             except Exception as e:  # noqa: BLE001
                 print(f"[error] {name}: {e}")
                 traceback.print_exc()
-                errors.append(name)
+                problems.append(f"{name}（{util.short_reason(e)}）")
             time.sleep(3)  # サイト間で間隔を空ける（マナー）
         browser.close()
 
     # エラー通知は6時間に1回まで
-    if errors:
-        now = dt.datetime.now(util.JST)
+    if problems:
         last = state.get("last_error_notify")
         ok_to_notify = True
         if last:
-            ok_to_notify = (now - dt.datetime.fromisoformat(last)) > dt.timedelta(hours=6)
+            ok_to_notify = (now - dt.datetime.fromisoformat(last)) > ERROR_NOTIFY_INTERVAL
         if ok_to_notify:
-            notify_lines.append(
-                f"⚠️ 取得エラー: {', '.join(errors)}（Actionsのdebug成果物を確認）"
-            )
+            notify_lines.append("⚠️ 取得できなかった区があります")
+            notify_lines.extend(f"・{p}" for p in problems)
+            notify_lines.append("（詳細は GitHub Actions のログと debug 成果物）")
             state["last_error_notify"] = now.isoformat(timespec="seconds")
 
     if notify_lines:
