@@ -1,5 +1,5 @@
 {
- "last_error_notify": "2026-12-29T06:05:17+09:00",
+ "last_error_notify": "2026-12-29T12:42:53+09:00",
  "sites": {
   "chuo": {
    "available": [],
@@ -11,7 +11,7 @@
   },
   "shinagawa": {
    "available": [],
-   "last_ok": "2026-12-29T06:06:19+09:00"
+   "last_ok": "2026-12-29T12:44:00+09:00"
   }
  }
 }
